@@ -21,13 +21,13 @@ import sttp.tapir.generic.auto._
 import sttp.tapir.server.vertx.VertxFutureServerInterpreter._
 
 import org.alephium.api.{alphJsonBody => jsonBody}
-import org.alephium.api.model.{ContractState, Val, ValByteVec, ValU256}
+import org.alephium.api.model.{ContractState, Val, ValBool, ValByteVec, ValU256}
 import org.alephium.explorer.AlephiumFutureSpec
 import org.alephium.explorer.ConfigDefaults.groupSetting
 import org.alephium.explorer.GenCoreApi.{apiKeyGen, contractStateGen}
 import org.alephium.explorer.api.BaseEndpoint
 import org.alephium.explorer.config.ExplorerConfig
-import org.alephium.explorer.config.ExplorerConfig.PowfiPool
+import org.alephium.explorer.config.ExplorerConfig.PricePool
 import org.alephium.explorer.service.{BlockFlowClient, EmptyBlockFlowClient}
 import org.alephium.explorer.service.market.MarketService.MobulaPriceRequest
 import org.alephium.explorer.web.Server
@@ -174,6 +174,31 @@ class MarketServiceSpec extends AlephiumFutureSpec {
     }
   }
 
+  "price EX from the Elexium ALPH/EX pool" in new Fixture {
+    marketService.start().futureValue
+
+    eventually {
+      ArraySeq("usd", "eur").foreach { currency =>
+        val prices = marketService.getPrices(ArraySeq(alph, "EX"), currency).rightValue
+        (prices(1).get - prices(0).get * exInAlph).abs < 1e-12 is true
+      }
+    }
+  }
+
+  "omit EX when the Elexium CPMM config points to a stable pool" in new Fixture {
+    override def elexiumPoolStable: Boolean = true
+
+    marketService.start().futureValue
+
+    eventually {
+      val prices = marketService.getPrices(ArraySeq(alph, "EX", "ONION"), "usd").rightValue
+      prices(0) is Some(alphPrice)
+      // An ONION quote confirms the shared pool cache has loaded.
+      prices(2).isDefined is true
+      prices(1) is None
+    }
+  }
+
   "price USD-pegged symbols at 1 USD" in new Fixture {
     override def usdPeggedSymbols: ArraySeq[String] = ArraySeq(usdt)
     val previousUsdtPrice                           = usdtPrice
@@ -193,6 +218,7 @@ class MarketServiceSpec extends AlephiumFutureSpec {
 
   trait Fixture {
     def usdPeggedSymbols: ArraySeq[String] = ArraySeq.empty
+    def elexiumPoolStable: Boolean         = false
 
     val localhost: InetAddress = InetAddress.getByName("127.0.0.1")
     val coingeckoPort          = SocketUtil.temporaryLocalPort(SocketUtil.Both)
@@ -206,12 +232,13 @@ class MarketServiceSpec extends AlephiumFutureSpec {
     val wbtc = "WBTC"
 
     val marketConfig = ExplorerConfig.Market(
-      MarketServiceSpec.symbolNames,
+      MarketServiceSpec.symbolNames.updated("EX", "elexium"),
       MarketServiceSpec.symbolNames,
       MarketServiceSpec.currencies,
       ArraySeq(alph),
       usdPeggedSymbols,
       powfiPools = MarketServiceSpec.powfiPools,
+      elexiumPools = ListMap("EX" -> PricePool(exPool, PricePool.ElexiumCpmm)),
       liquidityMinimum = 100,
       s"http://${localhost.getHostAddress()}:$mobulaPort",
       s"http://${localhost.getHostAddress()}:$coingeckoPort",
@@ -226,9 +253,10 @@ class MarketServiceSpec extends AlephiumFutureSpec {
       tokenListExpirationTime = FiniteDuration(1, "minutes")
     )
 
+    val poolStates = powfiPoolStates.updated(exPool, elexiumPoolState(elexiumPoolStable))
     val blockFlowClient: BlockFlowClient = new EmptyBlockFlowClient {
       override def fetchContractState(address: Address.Contract): Future[ContractState] =
-        powfiPoolStates.get(address.contractId) match {
+        poolStates.get(address.contractId) match {
           case Some(state) => Future.successful(state)
           case None        => Future.failed(new Exception(s"Contract not found: $address"))
         }
@@ -262,6 +290,7 @@ object MarketServiceSpec {
 
   val onionInAlph = 0.000138157860823049
   val auraInUsdt  = 0.00101582605111369
+  val exInAlph    = 0.06097526185912617
 
   private def contractId(hex: String): ContractId = ContractId.unsafe(Hash.unsafe(Hex.unsafe(hex)))
   private def byteVec(hex: String): Val           = ValByteVec(Hex.unsafe(hex))
@@ -273,17 +302,29 @@ object MarketServiceSpec {
   val onionId = "a7af44d2756d69dedf4ea4cf8e6415f1188b80e99f217d0b73e270b9c0408300"
   val auraId  = "4e0515f9d7daabd7cdae603e355a9ea015b5288380ef2206a10a531bc858d600"
   val daiId   = "3d0a1895108782acfa875c2829b0bf76cb586d95ffa4ea9855982667cc73b700"
+  val exId    = "cad22f7c98f13fe249c25199c61190a9fb4341f8af9b1c17fcff4cd4b2c3d200"
 
   val onionPool = contractId("9d72c74da2b22241cdba83e98e0dd562748b7eaffb45814695a22c18d33ebc00")
   val auraPool  = contractId("e30ba9494ef1701f8fa5cb211aa120c42af979aa12102adc8269668246887f00")
   val emptyPool = contractId("22" * 32)
+  val exPool    = contractId("bdfd20e132d12bde6c8fe352e0458470932bfdcad242492e8a5458b23e7f8900")
 
-  val powfiPools: ListMap[String, PowfiPool] = ListMap(
-    "ONION" -> PowfiPool(onionPool, PowfiPool.Clmm),
-    "AURA"  -> PowfiPool(auraPool, PowfiPool.Cpmm),
-    "AYIN"  -> PowfiPool(contractId("11" * 32), PowfiPool.Clmm),
-    "DAI"   -> PowfiPool(emptyPool, PowfiPool.Cpmm)
+  val powfiPools: ListMap[String, PricePool] = ListMap(
+    "ONION" -> PricePool(onionPool, PricePool.PowfiClmm),
+    "AURA"  -> PricePool(auraPool, PricePool.PowfiCpmm),
+    "AYIN"  -> PricePool(contractId("11" * 32), PricePool.PowfiClmm),
+    "DAI"   -> PricePool(emptyPool, PricePool.PowfiCpmm)
   )
+
+  def elexiumPoolState(stable: Boolean): ContractState =
+    poolState(
+      AVector(byteVec(""), byteVec(""), ValBool(stable), byteVec(alphId), byteVec(exId)),
+      AVector(
+        u256("404252252795665655208714"),
+        u256("102413953689073688076016"),
+        u256("1679598423466965269940663")
+      )
+    )
 
   val powfiPoolStates: Map[ContractId, ContractState] = Map(
     onionPool -> poolState(
@@ -439,6 +480,9 @@ object MarketServiceSpec {
       },
       "wrapped-bitcoin": {
         "usd": $wbtcCoingeckoPrice
+      },
+      "elexium": {
+        "usd": 3.86
       }
     }"""
 
@@ -477,6 +521,10 @@ object MarketServiceSpec {
       },
       {
         "priceUSD": $auraMobulaPrice,
+        "liquidityUSD": 1000
+      },
+      {
+        "priceUSD": 3.86,
         "liquidityUSD": 1000
       }
     ]
@@ -534,6 +582,11 @@ object MarketServiceSpec {
         {
           "id": "$auraId",
           "symbol": "AURA",
+          "decimals": 18
+        },
+        {
+          "id": "$exId",
+          "symbol": "EX",
           "decimals": 18
         }
       ]

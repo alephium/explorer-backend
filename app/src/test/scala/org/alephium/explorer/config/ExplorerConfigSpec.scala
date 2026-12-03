@@ -66,12 +66,22 @@ class ExplorerConfigSpec extends AlephiumSpec with ScalaCheckDrivenPropertyCheck
           config.market.powfiPools.keySet is (
             if (networkId == NetworkId.AlephiumMainNet) mainnetPowfiPools else Set.empty[String]
           )
+          val elexiumPools = config.market.elexiumPools
+          if (networkId == NetworkId.AlephiumMainNet) {
+            elexiumPools.keySet is Set("EX")
+            val exPool   = elexiumPools("EX")
+            val exPoolId = "bdfd20e132d12bde6c8fe352e0458470932bfdcad242492e8a5458b23e7f8900"
+            exPool.pool.toHexString is exPoolId
+            exPool.`type` is PricePool.ElexiumCpmm
+          } else {
+            elexiumPools.isEmpty is true
+          }
         }
     }
 
-    "reject unknown PowFi pool types" in {
+    "reject unknown price pool types" in {
       val config = ConfigFactory.parseString("type = uniswap")
-      Try(config.as[PowfiPool.Type]("type")).isFailure is true
+      Try(config.as[PricePool.Type]("type")).isFailure is true
     }
   }
 
