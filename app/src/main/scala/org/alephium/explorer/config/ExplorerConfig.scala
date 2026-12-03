@@ -182,11 +182,12 @@ object ExplorerConfig {
         .getOrElse(throw new ConfigException.BadValue("", s"Invalid contract id: $input"))
     }
 
-  implicit val powfiPoolTypeReader: ValueReader[PowfiPool.Type] =
+  implicit val pricePoolTypeReader: ValueReader[PricePool.Type] =
     ValueReader[String].map {
-      case "clmm" => PowfiPool.Clmm
-      case "cpmm" => PowfiPool.Cpmm
-      case other  => throw new ConfigException.BadValue("", s"Invalid PowFi pool type: $other")
+      case "clmm"         => PricePool.PowfiClmm
+      case "cpmm"         => PricePool.PowfiCpmm
+      case "elexium-cpmm" => PricePool.ElexiumCpmm
+      case other => throw new ConfigException.BadValue("", s"Invalid price pool type: $other")
     }
 
   implicit val locaTimeReader: ValueReader[LocalTime] =
@@ -305,7 +306,8 @@ object ExplorerConfig {
       currencies: ArraySeq[String],
       coingeckoPrioritySymbols: ArraySeq[String],
       usdPeggedSymbols: ArraySeq[String],
-      powfiPools: ListMap[String, PowfiPool],
+      powfiPools: ListMap[String, PricePool],
+      elexiumPools: ListMap[String, PricePool],
       liquidityMinimum: Double,
       mobulaUri: String,
       coingeckoUri: String,
@@ -320,12 +322,13 @@ object ExplorerConfig {
       tokenListExpirationTime: FiniteDuration
   )
 
-  final case class PowfiPool(pool: ContractId, `type`: PowfiPool.Type)
+  final case class PricePool(pool: ContractId, `type`: PricePool.Type)
 
-  object PowfiPool {
+  object PricePool {
     sealed trait Type
-    case object Clmm extends Type
-    case object Cpmm extends Type
+    case object PowfiClmm   extends Type
+    case object PowfiCpmm   extends Type
+    case object ElexiumCpmm extends Type
   }
 
   final private case class Explorer(

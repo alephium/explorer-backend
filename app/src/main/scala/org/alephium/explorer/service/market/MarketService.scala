@@ -17,11 +17,11 @@ import sttp.client4.httpclient.HttpClientFutureBackend
 import sttp.model.{Method, StatusCode, Uri}
 
 import org.alephium.api.UtilJson._
-import org.alephium.api.model.{ApiKey, ContractState, Val, ValByteVec, ValU256}
+import org.alephium.api.model.{ApiKey, ContractState, Val, ValBool, ValByteVec, ValU256}
 import org.alephium.explorer.api.model._
 import org.alephium.explorer.cache._
 import org.alephium.explorer.config.ExplorerConfig
-import org.alephium.explorer.config.ExplorerConfig.PowfiPool
+import org.alephium.explorer.config.ExplorerConfig.PricePool
 import org.alephium.explorer.foldFutures
 import org.alephium.explorer.service.BlockFlowClient
 import org.alephium.explorer.util.Scheduler
@@ -156,9 +156,11 @@ object MarketService extends StrictLogging {
         tokenListExpirationTime
       )(_ => getTokenListRemote(0))
 
-    private val powfiPricesCache: AsyncReloadingCache[ArraySeq[PowfiPrice]] =
-      AsyncReloadingCache[ArraySeq[PowfiPrice]](ArraySeq.empty, 5.minutes)(_ =>
-        getPowfiPricesRemote()
+    private val pricePools = marketConfig.powfiPools ++ marketConfig.elexiumPools
+
+    private val poolPricesCache: AsyncReloadingCache[ArraySeq[PoolPrice]] =
+      AsyncReloadingCache[ArraySeq[PoolPrice]](ArraySeq.empty, 5.minutes)(_ =>
+        getPoolPricesRemote()
       )
 
     /*
@@ -175,7 +177,7 @@ object MarketService extends StrictLogging {
         tokenListCache.expireAndReloadFuture().map { _ =>
           mobulaPricesCache.expireAndReload()
           coingeckoPricesCache.expireAndReload()
-          powfiPricesCache.expireAndReload()
+          poolPricesCache.expireAndReload()
         }
       )
       ratesCache.expireAndReload()
@@ -243,7 +245,7 @@ object MarketService extends StrictLogging {
           .toRight(s"Cannot find price for currency $currency")
         prices <- getPriceCache()
       } yield {
-        val powfiPrices = powfiPricesCache.get()
+        val poolPrices = poolPricesCache.get()
         def marketPrice(symbol: String): Option[Double] =
           if (marketConfig.usdPeggedSymbols.contains(symbol)) {
             Some(1.0)
@@ -251,11 +253,11 @@ object MarketService extends StrictLogging {
             prices.find(_.symbol == symbol).map(_.price)
           }
         def usdPrice(symbol: String): Option[Double] =
-          if (marketConfig.powfiPools.contains(symbol)) {
+          if (pricePools.contains(symbol)) {
             for {
-              powfi <- powfiPrices.find(_.symbol == symbol)
-              quote <- marketPrice(powfi.quoteSymbol)
-            } yield powfi.price * quote
+              poolPrice <- poolPrices.find(_.symbol == symbol)
+              quote     <- marketPrice(poolPrice.quoteSymbol)
+            } yield poolPrice.price * quote
           } else {
             marketPrice(symbol)
           }
@@ -264,19 +266,19 @@ object MarketService extends StrictLogging {
       }
     }
 
-    private def getPowfiPricesRemote(): Future[ArraySeq[PowfiPrice]] = {
+    private def getPoolPricesRemote(): Future[ArraySeq[PoolPrice]] = {
       val tokens = tokenListCache.get().map(_.tokens)
       Future
-        .sequence(ArraySeq.from(marketConfig.powfiPools).map { case (symbol, pool) =>
+        .sequence(ArraySeq.from(pricePools).map { case (symbol, pool) =>
           blockFlowClient
             .fetchContractState(Address.contract(pool.pool))
-            .map(state => tokens.flatMap(powfiPrice(symbol, pool.`type`, state, _)))
+            .map(state => tokens.flatMap(poolPrice(symbol, pool.`type`, state, _)))
             .recover { case error => Left(error.getMessage) }
             .map {
               case Right(price) => Some(price)
               case Left(error) =>
                 logger
-                  .error(s"Cannot price $symbol from PowFi pool ${pool.pool.toHexString}: $error")
+                  .error(s"Cannot price $symbol from pool ${pool.pool.toHexString}: $error")
                 None
             }
         })
@@ -285,21 +287,23 @@ object MarketService extends StrictLogging {
 
     private val q96: Double = math.pow(2, 96) // scalastyle:ignore magic.number
 
-    private def powfiPrice(
+    private def poolPrice(
         symbol: String,
-        poolType: PowfiPool.Type,
+        poolType: PricePool.Type,
         state: ContractState,
         tokens: ArraySeq[TokenList.Entry]
-    ): Either[String, PowfiPrice] = {
+    ): Either[String, PoolPrice] = {
       val (token0Index, rawPrice) = poolType match {
-        case PowfiPool.Clmm =>
+        case PricePool.PowfiClmm =>
           (6, u256Field(state.mutFields, 1).map(sqrtPriceX96 => math.pow(sqrtPriceX96 / q96, 2)))
-        case PowfiPool.Cpmm =>
-          val rawPrice = for {
-            reserve0 <- u256Field(state.mutFields, 1)
-            reserve1 <- u256Field(state.mutFields, 2)
-          } yield reserve1 / reserve0
-          (1, rawPrice)
+        case PricePool.PowfiCpmm =>
+          (1, reserveRatio(state.mutFields))
+        case PricePool.ElexiumCpmm =>
+          val stableFlag = state.immFields.get(2)
+          val cpmmPrice = Either
+            .cond(stableFlag.contains(ValBool(false)), (), "Expected an Elexium CPMM pool")
+            .flatMap(_ => reserveRatio(state.mutFields))
+          (3, cpmmPrice)
       }
       for {
         token0 <- tokenField(state.immFields, token0Index, tokens)
@@ -308,15 +312,21 @@ object MarketService extends StrictLogging {
         price0 = raw * math.pow(10, (token0.decimals - token1.decimals).toDouble)
         price <-
           if (token0.symbol == symbol) {
-            Right(PowfiPrice(symbol, token1.symbol, price0))
+            Right(PoolPrice(symbol, token1.symbol, price0))
           } else if (token1.symbol == symbol) {
-            Right(PowfiPrice(symbol, token0.symbol, 1 / price0))
+            Right(PoolPrice(symbol, token0.symbol, 1 / price0))
           } else {
             Left(s"$symbol is not in the pool")
           }
         _ <- Either.cond(price.price > 0 && !price.price.isInfinite, (), s"Invalid price $price")
       } yield price
     }
+
+    private def reserveRatio(fields: AVector[Val]): Either[String, Double] =
+      for {
+        reserve0 <- u256Field(fields, 1)
+        reserve1 <- u256Field(fields, 2)
+      } yield reserve1 / reserve0
 
     private def u256Field(fields: AVector[Val], index: Int): Either[String, Double] =
       fields.get(index) match {
@@ -844,5 +854,5 @@ object MarketService extends StrictLogging {
 
   final private case class CoingeckoPrice(symbol: String, price: Double) extends Price
 
-  final private case class PowfiPrice(symbol: String, quoteSymbol: String, price: Double)
+  final private case class PoolPrice(symbol: String, quoteSymbol: String, price: Double)
 }
